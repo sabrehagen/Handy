@@ -22,7 +22,7 @@ jobs:
       contents: write
     uses: ./.github/workflows/build.yml
     with:
-      platform: "ubuntu-22.04"
+      platform: "ubuntu-24.04"
       target: "x86_64-unknown-linux-gnu"
       build-args: "--bundles deb"
       asset-prefix: "handy"
@@ -41,7 +41,7 @@ jobs:
       - name: Download deb artifact
         uses: actions/download-artifact@v4
         with:
-          name: handy-ubuntu-22.04-x86_64-unknown-linux-gnu
+          name: handy-ubuntu-24.04-x86_64-unknown-linux-gnu
           path: dist
 
       - name: Publish GitHub release
