@@ -471,7 +471,8 @@
         "output": "Изход",
         "transcription": "Транскрипция",
         "history": "История",
-        "experimental": "Експериментални"
+        "experimental": "Експериментални",
+        "localApi": "Local API"
       },
       "experimentalToggle": {
         "label": "Експериментални функции",
@@ -626,6 +627,32 @@
           "simplified": "Опростени",
           "traditionalTw": "Традиционни (Тайван)",
           "traditionalHk": "Традиционни (Хонконг)"
+        }
+      },
+      "localApi": {
+        "enabled": {
+          "label": "Local OpenAI-Compatible API",
+          "description": "Expose Handy’s active transcription model on localhost (127.0.0.1) via OpenAI-compatible HTTP endpoints (/v1/models, /v1/audio/transcriptions). Direct Handy dictation always takes priority."
+        },
+        "endpoint": {
+          "title": "API Base URL",
+          "description": "Point OpenAI-compatible clients here (supports /v1/models, /v1/audio/transcriptions, and /health).",
+          "copy": "Copy",
+          "copied": "Copied",
+          "copyError": "Failed to copy API URL to clipboard."
+        },
+        "port": {
+          "title": "Port",
+          "description": "Loopback TCP port on 127.0.0.1 (1024–65535).",
+          "invalid": "Port must be between {{min}} and {{max}}."
+        },
+        "lowPriorityUserAgents": {
+          "title": "Low-Priority Clients (User-Agent)",
+          "description": "Requests whose User-Agent matches any entry below (or that send X-Handy-Priority: low) queue behind normal HTTP clients and interactive dictation.",
+          "placeholder": "e.g. screenpipe",
+          "add": "Add",
+          "remove": "Remove {{agent}}",
+          "duplicate": "\"{{agent}}\" is already in the list"
         }
       }
     },

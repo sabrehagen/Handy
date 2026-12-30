@@ -217,6 +217,31 @@ const settingUpdaters: {
     commands.changeLanguageDetectionSetting(value as LanguageDetectionMode),
   language_detection_window_secs: (value) =>
     commands.changeLanguageDetectionWindowSetting(value as number),
+  local_api_enabled: async (value) => {
+    const result = await commands.changeLocalApiEnabledSetting(
+      value as boolean,
+    );
+    if (result.status === "error") {
+      notify({ title: result.error });
+      throw new Error(result.error);
+    }
+  },
+  local_api_port: async (value) => {
+    const result = await commands.changeLocalApiPortSetting(value as number);
+    if (result.status === "error") {
+      notify({ title: result.error });
+      throw new Error(result.error);
+    }
+  },
+  local_api_low_priority_user_agents: async (value) => {
+    const result = await commands.changeLocalApiLowPriorityUserAgentsSetting(
+      value as string[],
+    );
+    if (result.status === "error") {
+      notify({ title: result.error });
+      throw new Error(result.error);
+    }
+  },
 };
 
 export const useSettingsStore = create<SettingsStore>()(

@@ -1,9 +1,10 @@
-use crate::audio_toolkit::chunking;
+use crate::audio_toolkit::chunking::{self, Chunker};
 use crate::audio_toolkit::{
     apply_custom_words, detect_output_language, normalize_transcription_output,
     remove_filler_words, OutputLanguageEvidence,
 };
 use crate::chinese_script::{chinese_variety_for_text, convert_chinese_script};
+use crate::engine_gate::GateBusy;
 use crate::engine_supervisor::{
     CancelMark, DeviceInfo, DeviceSelector, EngineError, EngineSupervisor, LoadSpec, LoadedInfo,
     Unloading,
@@ -12,7 +13,7 @@ use crate::language_detection::speech::speech_head;
 use crate::language_detection::{
     IdentifyError, LanguageDecision, LanguageDetector, LanguageSource, Plan,
 };
-use crate::managers::audio::{create_smoothed_detector, AudioRecordingManager};
+use crate::managers::audio::{create_detector, create_smoothed_detector, AudioRecordingManager};
 use crate::managers::model::ModelManager;
 use crate::notices::{self, Notice, NoticeCode, NoticeSource};
 use crate::overlay;
@@ -26,8 +27,9 @@ use log::{debug, error, info, warn};
 use policy::{batch_decode, live_decode, BatchDecode, ModelTraits};
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -275,6 +277,9 @@ pub struct TranscriptionManager {
     /// True while a background job is queued or running. It holds the model,
     /// so one transcript is never written by two models.
     job_active: Arc<AtomicBool>,
+    /// Number of in-flight external API transcription requests. Prevents the
+    /// idle watcher or immediate unload from dropping the model mid-request.
+    api_active: Arc<AtomicUsize>,
     /// Handy's spoken-language detector, loaded in this process on first
     /// use and unloaded with the model.
     language_detector: Arc<LanguageDetector>,
@@ -298,6 +303,7 @@ impl TranscriptionManager {
             next_stream_worker_id: Arc::new(AtomicU64::new(1)),
             active_stream_worker: Arc::new(AtomicU64::new(0)),
             job_active: Arc::new(AtomicBool::new(false)),
+            api_active: Arc::new(AtomicUsize::new(0)),
             language_detector: Arc::new(LanguageDetector::default()),
         };
 
@@ -326,12 +332,13 @@ impl TranscriptionManager {
                         continue;
                     }
 
-                    // While recording or transcribing a file, keep the idle
-                    // timer fresh so the model is never unloaded mid-session.
+                    // While recording, transcribing a file, or serving a local
+                    // API request, keep the idle timer fresh so the model is
+                    // never unloaded mid-session.
                     let is_recording = app_handle_cloned
                         .try_state::<Arc<AudioRecordingManager>>()
                         .is_some_and(|a| a.is_recording());
-                    if is_recording || manager_cloned.job_active() {
+                    if is_recording || manager_cloned.job_active() || manager_cloned.api_active() {
                         manager_cloned.touch_activity();
                         continue;
                     }
@@ -502,9 +509,8 @@ impl TranscriptionManager {
     /// is loaded. Never waits for the worker to exit, so it is safe on any
     /// thread, including the event loop.
     pub fn maybe_unload_immediately(&self, context: &str) {
-        // A file job keeps the model for its remaining chunks; it unloads
-        // the model itself when it ends.
-        if self.job_active() {
+        // A file job or local API request keeps the model until it completes.
+        if self.job_active() || self.api_active() {
             return;
         }
         let settings = get_settings(&self.app_handle);
@@ -788,6 +794,11 @@ impl TranscriptionManager {
         self.job_active.store(active, Ordering::Release);
     }
 
+    /// Whether an external API transcription request is currently active.
+    pub fn api_active(&self) -> bool {
+        self.api_active.load(Ordering::Acquire) > 0
+    }
+
     /// Refuses a model switch, unload or delete while a file job holds the
     /// model.
     pub fn ensure_model_unlocked(&self) -> std::result::Result<(), String> {
@@ -980,6 +991,199 @@ impl TranscriptionManager {
     /// a file from the CLI.
     pub fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
         Ok(self.complete(Instant::now(), audio, None)?.text)
+    }
+
+    /// Resolves an external API request's optional `model` parameter against
+    /// Handy's currently selected/loaded model without silently evicting the
+    /// user's interactive dictation model.
+    pub fn resolve_external_model(
+        &self,
+        requested: Option<&str>,
+    ) -> std::result::Result<String, ExternalTranscriptionError> {
+        let settings = get_settings(&self.app_handle);
+        let active_model = self
+            .get_current_model()
+            .filter(|m| !m.is_empty())
+            .unwrap_or(settings.selected_model);
+        if active_model.is_empty() {
+            return Err(ExternalTranscriptionError::NoModelSelected);
+        }
+
+        let Some(requested) = requested.map(str::trim).filter(|m| !m.is_empty()) else {
+            return Ok(active_model);
+        };
+
+        let active_filename = self
+            .model_manager
+            .get_model_info(&active_model)
+            .map(|m| m.filename);
+        if matches_active_model_name(requested, &active_model, active_filename.as_deref()) {
+            return Ok(active_model);
+        }
+
+        // Also accept catalog/hyphenated aliases that resolve to the active model.
+        if self
+            .model_manager
+            .get_model_info(requested)
+            .is_some_and(|info| info.id == active_model)
+        {
+            return Ok(active_model);
+        }
+
+        Err(ExternalTranscriptionError::ModelNotActive {
+            requested: requested.to_string(),
+            active: active_model,
+        })
+    }
+
+    /// Transcribes 16 kHz mono PCM for an external API caller without touching
+    /// Handy's history, clipboard, overlay, or dictation post-processing.
+    ///
+    /// For multi-chunk audio, `yield_between_chunks` is invoked before each
+    /// chunk so the caller can release and re-acquire its engine gate lease if
+    /// interactive dictation begins mid-file.
+    pub fn transcribe_external<F>(
+        &self,
+        audio: Vec<f32>,
+        req: ExternalTranscriptionRequest,
+        mut yield_between_chunks: F,
+    ) -> std::result::Result<ExternalTranscriptionResult, ExternalTranscriptionError>
+    where
+        F: FnMut() -> std::result::Result<(), GateBusy>,
+    {
+        let active_model = self.resolve_external_model(req.model.as_deref())?;
+        let duration_secs = audio.len() as f64 / 16_000.0;
+
+        let result = {
+            let _api_guard = ApiActiveGuard::enter(&self.api_active);
+
+            self.touch_activity();
+            self.initiate_model_load(false);
+            {
+                let mut is_loading = self.is_loading.lock().unwrap();
+                while *is_loading {
+                    is_loading = self.loading_condvar.wait(is_loading).unwrap();
+                }
+            }
+
+            let Some(info) = self.engine.loaded() else {
+                return Err(ExternalTranscriptionError::ModelNotLoaded(format!(
+                    "Model '{}' could not be loaded for transcription.",
+                    active_model
+                )));
+            };
+
+            if req.translate_to_english && !info.capabilities.supports_translate {
+                return Err(ExternalTranscriptionError::TranslationUnsupported(
+                    active_model,
+                ));
+            }
+
+            if audio.is_empty() {
+                return Ok(ExternalTranscriptionResult {
+                    text: String::new(),
+                    language: None,
+                    model: active_model,
+                    duration_secs: 0.0,
+                });
+            }
+
+            let settings = get_settings(&self.app_handle);
+            let effective_language = match req
+                .language
+                .as_deref()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("auto"))
+            {
+                Some(lang) => lang.to_ascii_lowercase(),
+                None => {
+                    let plan = self.language_plan(&settings, &active_model, &info);
+                    let setup = self.setup_for(&info, &settings, &plan, &audio);
+                    setup.language.intent().to_string()
+                }
+            };
+
+            let run_plan = transcribe_cpp_run_plan(
+                req.translate_to_english,
+                &effective_language,
+                &info.capabilities.languages,
+                info.capabilities.supports_translate,
+            );
+            let vocab_terms = req
+                .prompt
+                .as_deref()
+                .map(parse_prompt_vocabulary)
+                .unwrap_or_default();
+            let run_options = RunOptions {
+                task: run_plan.task,
+                language: run_plan.language.clone(),
+                target_language: run_plan.target_language,
+                vocabulary: vocabulary_for_model(info.supports_vocabulary, &vocab_terms),
+                ..Default::default()
+            };
+
+            let (raw_text, detected_language) =
+                match batch_decode(ModelTraits::of(&info), settings.long_form_chunking) {
+                    BatchDecode::Chunked => {
+                        const FEED_SAMPLES: usize = 60 * 16_000;
+                        let backend = settings.vad_backend;
+                        let app_handle = self.app_handle.clone();
+                        let mut chunker =
+                            Chunker::new(Box::new(move || create_detector(backend, &app_handle)));
+                        let mut pieces = audio.chunks(FEED_SAMPLES);
+                        let mut transcripts = Vec::new();
+                        loop {
+                            let (chunks, last) = match pieces.next() {
+                                Some(piece) => (chunker.push(piece), false),
+                                None => (chunker.finish(), true),
+                            };
+                            for chunk in chunks {
+                                yield_between_chunks().map_err(ExternalTranscriptionError::Busy)?;
+                                let mark = self.engine.cancel_mark();
+                                let transcript = self
+                                    .run_batch(mark, chunk, &run_options, &active_model)
+                                    .map_err(|e| {
+                                        ExternalTranscriptionError::Failed(
+                                            engine_error(e).to_string(),
+                                        )
+                                    })?;
+                                transcripts.push(transcript);
+                            }
+                            if last {
+                                break;
+                            }
+                        }
+                        join_chunks(transcripts)
+                    }
+                    BatchDecode::Whole => {
+                        let mark = self.engine.cancel_mark();
+                        let transcript = self
+                            .run_batch(mark, audio, &run_options, &active_model)
+                            .map_err(|e| {
+                            ExternalTranscriptionError::Failed(engine_error(e).to_string())
+                        })?;
+                        (transcript.text, transcript.language)
+                    }
+                };
+
+            self.touch_activity();
+            let text = raw_text.trim().to_string();
+            let language = detected_language
+                .filter(|l| !l.is_empty() && l != "auto")
+                .or(run_plan.language);
+
+            Ok(ExternalTranscriptionResult {
+                text,
+                language,
+                model: active_model,
+                duration_secs,
+            })
+        };
+
+        if !crate::tray::dictation_in_progress(&self.app_handle) {
+            self.maybe_unload_immediately("local api transcription");
+        }
+        result
     }
 
     /// Transcribe a finished recording: what its live decode produced, or a
@@ -1231,6 +1435,125 @@ impl TranscriptionManager {
                 transcript
             })
     }
+}
+
+/// Parameters for an external (local API / IPC) batch transcription request.
+#[derive(Debug, Clone, Default)]
+pub struct ExternalTranscriptionRequest {
+    pub model: Option<String>,
+    pub language: Option<String>,
+    pub prompt: Option<String>,
+    pub translate_to_english: bool,
+}
+
+/// Result returned by [`TranscriptionManager::transcribe_external`].
+#[derive(Debug, Clone)]
+pub struct ExternalTranscriptionResult {
+    pub text: String,
+    pub language: Option<String>,
+    pub model: String,
+    pub duration_secs: f64,
+}
+
+/// Structured failure from [`TranscriptionManager::transcribe_external`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalTranscriptionError {
+    NoModelSelected,
+    ModelNotActive { requested: String, active: String },
+    ModelNotLoaded(String),
+    TranslationUnsupported(String),
+    Busy(GateBusy),
+    Failed(String),
+}
+
+impl fmt::Display for ExternalTranscriptionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoModelSelected => write!(
+                f,
+                "No transcription model is selected in Handy. Select and download a model in Handy settings."
+            ),
+            Self::ModelNotActive { requested, active } => write!(
+                f,
+                "Model '{}' is not active in Handy (active model is '{}'). Switch models in Handy settings or omit/use 'default'.",
+                requested, active
+            ),
+            Self::ModelNotLoaded(msg) => write!(f, "{}", msg),
+            Self::TranslationUnsupported(model) => write!(
+                f,
+                "Active model '{}' does not support translation to English.",
+                model
+            ),
+            Self::Busy(busy) => write!(f, "{}", busy.message()),
+            Self::Failed(msg) => write!(f, "{}", msg),
+        }
+    }
+}
+
+impl std::error::Error for ExternalTranscriptionError {}
+
+struct ApiActiveGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> ApiActiveGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter }
+    }
+}
+
+impl Drop for ApiActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Whether `requested` refers to Handy's currently active model (or is a
+/// standard OpenAI/generic default alias).
+fn matches_active_model_name(
+    requested: &str,
+    active_model: &str,
+    active_filename: Option<&str>,
+) -> bool {
+    let req = requested.trim();
+    if req.is_empty()
+        || req.eq_ignore_ascii_case("default")
+        || req.eq_ignore_ascii_case("active")
+        || req.eq_ignore_ascii_case("handy")
+        || req.eq_ignore_ascii_case("whisper-1")
+        || req.eq_ignore_ascii_case(active_model)
+    {
+        return true;
+    }
+
+    if let Some(filename) = active_filename {
+        if req.eq_ignore_ascii_case(filename) {
+            return true;
+        }
+        if let Some(stem) = std::path::Path::new(filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+        {
+            if req.eq_ignore_ascii_case(stem) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Splits an OpenAI `prompt` / `context` string into vocabulary bias terms.
+fn parse_prompt_vocabulary(prompt: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    for raw in prompt.split([',', '\n']) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !terms.iter().any(|existing| existing == trimmed) {
+            terms.push(trimmed.to_string());
+        }
+    }
+    terms
 }
 
 /// What a batch transcription runs with, read once before its first run.
@@ -2479,6 +2802,40 @@ mod tests {
             assert!(!echoes_vocabulary(speech, &words), "{speech}");
         }
         assert!(!echoes_vocabulary("Handy Qwen VRAM", &[]));
+    }
+
+    #[test]
+    fn external_model_aliases_match_active_model() {
+        let active = "parakeet-unified-en-0.6b";
+        let filename = Some("parakeet-unified-en-0.6b-Q8_0.gguf");
+        assert!(matches_active_model_name("", active, filename));
+        assert!(matches_active_model_name("default", active, filename));
+        assert!(matches_active_model_name("whisper-1", active, filename));
+        assert!(matches_active_model_name("handy", active, filename));
+        assert!(matches_active_model_name(active, active, filename));
+        assert!(matches_active_model_name(
+            "parakeet-unified-en-0.6b-Q8_0.gguf",
+            active,
+            filename
+        ));
+        assert!(matches_active_model_name(
+            "parakeet-unified-en-0.6b-Q8_0",
+            active,
+            filename
+        ));
+        assert!(!matches_active_model_name(
+            "whisper-large-v3",
+            active,
+            filename
+        ));
+    }
+
+    #[test]
+    fn parses_prompt_vocabulary_terms() {
+        assert_eq!(
+            parse_prompt_vocabulary("Handy, Screenpipe\nParakeet, Handy , "),
+            vec!["Handy", "Screenpipe", "Parakeet"]
+        );
     }
 }
 

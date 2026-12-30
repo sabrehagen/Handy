@@ -3,7 +3,9 @@
 
 use anyhow::Result;
 use log::{debug, info, warn};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tauri::Manager;
 use transcribe_cpp::Transcript;
 
 use super::{
@@ -11,6 +13,7 @@ use super::{
     Transcription, TranscriptionManager,
 };
 use crate::audio_toolkit::chunking::Chunker;
+use crate::engine_gate::{EngineGate, RequestPriority};
 use crate::engine_supervisor::EngineError;
 use crate::managers::audio::create_detector;
 
@@ -83,6 +86,29 @@ impl TranscriptionManager {
                     if !control.proceed() {
                         return Ok(None);
                     }
+                    // Acquire a low-priority lease on the shared engine gate
+                    // (when active) in short slices so cancellation stays
+                    // responsive while dictation and normal HTTP requests jump
+                    // ahead of background file jobs.
+                    let _lease = if let Some(gate) = self.app_handle.try_state::<Arc<EngineGate>>()
+                    {
+                        let gate = Arc::clone(&gate);
+                        loop {
+                            if !control.proceed() {
+                                return Ok(None);
+                            }
+                            match gate.acquire(
+                                RequestPriority::Low,
+                                Duration::from_millis(200),
+                                None,
+                            ) {
+                                Ok(lease) => break Some(lease),
+                                Err(_) => continue,
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     attempts += 1;
                     // A fresh mark per chunk: a dictation's cancel stops only
                     // the chunk it caught, which is then tried again.
