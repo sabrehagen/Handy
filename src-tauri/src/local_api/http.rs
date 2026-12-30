@@ -384,9 +384,8 @@ fn read_chunked_body<R: BufRead>(
             ));
         };
         let hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_size = usize::from_str_radix(hex, 16).map_err(|_| {
-            HttpReadError::BadRequest(format!("Invalid chunk size: {}", size_line))
-        })?;
+        let chunk_size = usize::from_str_radix(hex, 16)
+            .map_err(|_| HttpReadError::BadRequest(format!("Invalid chunk size: {}", size_line)))?;
 
         if chunk_size == 0 {
             // Drain optional trailing headers until blank line.

@@ -68,9 +68,7 @@ impl GateBusy {
 
     pub fn message(&self) -> &'static str {
         match self {
-            Self::QueueFull { .. } => {
-                "Handy transcription queue is full; please retry shortly."
-            }
+            Self::QueueFull { .. } => "Handy transcription queue is full; please retry shortly.",
             Self::TimedOut {
                 dictation_active: true,
                 ..
@@ -218,7 +216,13 @@ impl EngineGate {
 
         let waiter_id = state.next_id;
         state.next_id = state.next_id.wrapping_add(1).max(1);
-        insert_waiter(&mut state.queue, Waiter { id: waiter_id, priority });
+        insert_waiter(
+            &mut state.queue,
+            Waiter {
+                id: waiter_id,
+                priority,
+            },
+        );
 
         loop {
             if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {

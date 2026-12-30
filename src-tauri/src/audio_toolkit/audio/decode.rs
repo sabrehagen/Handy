@@ -45,7 +45,11 @@ pub fn decode_audio_file(path: &Path) -> Result<Vec<f32>> {
 /// Decodes in-memory audio bytes (WAV, MP3, FLAC, OGG/Opus, M4A, WebM, etc.)
 /// downmixed to mono and resampled to 16 kHz.
 pub fn decode_audio_bytes(bytes: Vec<u8>, extension_hint: Option<&str>) -> Result<Vec<f32>> {
-    decode_media_source(Box::new(Cursor::new(bytes)), extension_hint, "uploaded audio")
+    decode_media_source(
+        Box::new(Cursor::new(bytes)),
+        extension_hint,
+        "uploaded audio",
+    )
 }
 
 fn decode_media_source(

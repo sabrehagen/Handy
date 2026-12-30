@@ -1128,9 +1128,8 @@ impl TranscriptionManager {
                         const FEED_SAMPLES: usize = 60 * 16_000;
                         let backend = settings.vad_backend;
                         let app_handle = self.app_handle.clone();
-                        let mut chunker = Chunker::new(Box::new(move || {
-                            create_detector(backend, &app_handle)
-                        }));
+                        let mut chunker =
+                            Chunker::new(Box::new(move || create_detector(backend, &app_handle)));
                         let mut pieces = audio.chunks(FEED_SAMPLES);
                         let mut transcripts = Vec::new();
                         loop {
@@ -1161,8 +1160,8 @@ impl TranscriptionManager {
                         let transcript = self
                             .run_batch(mark, audio, &run_options, &active_model)
                             .map_err(|e| {
-                                ExternalTranscriptionError::Failed(engine_error(e).to_string())
-                            })?;
+                            ExternalTranscriptionError::Failed(engine_error(e).to_string())
+                        })?;
                         (transcript.text, transcript.language)
                     }
                 };

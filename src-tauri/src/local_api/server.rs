@@ -689,13 +689,7 @@ fn format_transcription_response(
             struct JsonPayload<'a> {
                 text: &'a str,
             }
-            HttpResponse::json(
-                200,
-                "OK",
-                &JsonPayload {
-                    text: &result.text,
-                },
-            )
+            HttpResponse::json(200, "OK", &JsonPayload { text: &result.text })
         }
         ResponseFormat::Text => HttpResponse::text(200, "OK", result.text.clone()),
         ResponseFormat::VerboseJson => {
