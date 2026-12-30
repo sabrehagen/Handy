@@ -9,12 +9,14 @@ mod chinese_script;
 pub mod cli;
 mod clipboard;
 mod commands;
+pub mod engine_gate;
 pub mod engine_supervisor;
 mod helpers;
 mod input;
 mod language_detection;
 mod languages;
 mod llm_client;
+pub mod local_api;
 mod managers;
 mod memory;
 mod notices;
@@ -213,14 +215,22 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     );
     let history_manager =
         Arc::new(HistoryManager::new(app_handle).expect("Failed to initialize history manager"));
+    let engine_gate = Arc::new(engine_gate::EngineGate::default());
+    let local_api_manager = Arc::new(local_api::LocalApiManager::new(engine_gate.clone()));
 
     // Add managers to Tauri's managed state
     app_handle.manage(recording_manager.clone());
     app_handle.manage(model_manager.clone());
     app_handle.manage(transcription_manager.clone());
     app_handle.manage(history_manager.clone());
+    app_handle.manage(engine_gate);
+    app_handle.manage(local_api_manager.clone());
     app_handle.manage(tray::TrayState::new());
     app_handle.manage(TranscriptionJobManager::new(app_handle));
+
+    if let Err(err) = local_api_manager.reconcile(app_handle) {
+        log::warn!("Local API server did not start at launch: {}", err);
+    }
 
     // Note: Shortcuts are NOT initialized here.
     // The frontend is responsible for calling the `initialize_shortcuts` command
@@ -811,6 +821,10 @@ pub fn run(cli_args: CliArgs) {
             commands::transcription::get_model_load_status,
             commands::transcription::get_language_status,
             commands::transcription::unload_model_manually,
+            commands::local_api::change_local_api_enabled_setting,
+            commands::local_api::change_local_api_port_setting,
+            commands::local_api::change_local_api_low_priority_user_agents_setting,
+            commands::local_api::get_local_api_status,
             commands::history::get_history_entries,
             commands::history::toggle_history_entry_saved,
             commands::history::get_audio_file_path,

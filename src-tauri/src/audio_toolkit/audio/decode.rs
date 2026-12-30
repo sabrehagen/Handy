@@ -6,13 +6,14 @@ use log::{debug, warn};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
 use std::fs::File;
+use std::io::Cursor;
 use std::path::Path;
 use std::sync::LazyLock;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{CodecRegistry, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia_adapter_libopus::OpusDecoder;
@@ -37,9 +38,24 @@ fn codecs() -> &'static CodecRegistry {
 /// to 16 kHz.
 pub fn decode_audio_file(path: &Path) -> Result<Vec<f32>> {
     let file = File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
-    let source = MediaSourceStream::new(Box::new(file), Default::default());
+    let extension = path.extension().and_then(|e| e.to_str());
+    decode_media_source(Box::new(file), extension, &path.display().to_string())
+}
+
+/// Decodes in-memory audio bytes (WAV, MP3, FLAC, OGG/Opus, M4A, WebM, etc.)
+/// downmixed to mono and resampled to 16 kHz.
+pub fn decode_audio_bytes(bytes: Vec<u8>, extension_hint: Option<&str>) -> Result<Vec<f32>> {
+    decode_media_source(Box::new(Cursor::new(bytes)), extension_hint, "uploaded audio")
+}
+
+fn decode_media_source(
+    media: Box<dyn MediaSource>,
+    extension_hint: Option<&str>,
+    label: &str,
+) -> Result<Vec<f32>> {
+    let source = MediaSourceStream::new(media, Default::default());
     let mut hint = Hint::new();
-    if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
+    if let Some(extension) = extension_hint {
         hint.with_extension(extension);
     }
     let mut format = symphonia::default::get_probe()
@@ -117,7 +133,7 @@ pub fn decode_audio_file(path: &Path) -> Result<Vec<f32>> {
         "Decoded {:.1}s of audio at {} Hz from {}",
         resampled.input_len as f64 / resampled.rate as f64,
         resampled.rate,
-        path.display()
+        label
     );
     resampled.finish()
 }
@@ -350,5 +366,29 @@ mod tests {
         let path = dir.path().join("notes.txt");
         std::fs::write(&path, "not audio at all").unwrap();
         assert!(decode_audio_file(&path).is_err());
+    }
+
+    #[test]
+    fn decodes_in_memory_wav_bytes_to_16k_mono() {
+        let spec = WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = WavWriter::new(&mut cursor, spec).unwrap();
+            for sample in tone(16_000, 16_000) {
+                writer
+                    .write_sample((sample * i16::MAX as f32) as i16)
+                    .unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+        let samples = decode_audio_bytes(cursor.into_inner(), Some("wav")).unwrap();
+        assert_eq!(samples.len(), 16_000);
+        let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!((0.4..0.6).contains(&peak), "peak {}", peak);
     }
 }

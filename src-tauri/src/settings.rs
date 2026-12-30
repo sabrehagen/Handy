@@ -572,6 +572,23 @@ pub struct AppSettings {
     /// `overlay_position` (position `none` → style `None`).
     #[serde(default = "default_overlay_style")]
     pub overlay_style: OverlayStyle,
+    /// Whether the opt-in loopback OpenAI-compatible HTTP API server is enabled.
+    #[serde(default)]
+    pub local_api_enabled: bool,
+    /// Loopback TCP port for the local OpenAI-compatible HTTP API server.
+    #[serde(default = "default_local_api_port")]
+    pub local_api_port: u16,
+    /// Case-insensitive `User-Agent` substrings whose local API requests are
+    /// queued at low priority behind normal HTTP clients and direct dictation.
+    #[serde(default)]
+    pub local_api_low_priority_user_agents: Vec<String>,
+}
+
+/// Default loopback port for the local OpenAI-compatible HTTP API server.
+pub const DEFAULT_LOCAL_API_PORT: u16 = 8178;
+
+fn default_local_api_port() -> u16 {
+    DEFAULT_LOCAL_API_PORT
 }
 
 fn default_model() -> String {
@@ -1076,6 +1093,9 @@ pub fn get_default_settings() -> AppSettings {
         language_detection: LanguageDetectionMode::default(),
         language_detection_window_secs: default_language_detection_window_secs(),
         overlay_style: default_overlay_style(),
+        local_api_enabled: false,
+        local_api_port: default_local_api_port(),
+        local_api_low_priority_user_agents: Vec::new(),
     }
 }
 
@@ -2170,5 +2190,13 @@ mod tests {
         ));
         assert!(!linux_self_update_possible(Some(BundleKind::Other), all));
         assert!(!linux_self_update_possible(None, all));
+    }
+
+    #[test]
+    fn local_api_settings_default_off_on_loopback_port() {
+        let settings = get_default_settings();
+        assert!(!settings.local_api_enabled);
+        assert_eq!(settings.local_api_port, DEFAULT_LOCAL_API_PORT);
+        assert!(settings.local_api_low_priority_user_agents.is_empty());
     }
 }

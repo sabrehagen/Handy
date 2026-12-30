@@ -293,6 +293,12 @@ fn sync_tray_with(app: &AppHandle, update: impl FnOnce(&mut TrayInner)) {
         (inner.next_seq, inner.icon_state)
     };
 
+    // Keep the shared engine priority gate in sync with interactive dictation
+    // state immediately (even when `--no-tray` skips building a TrayIcon).
+    if let Some(gate) = app.try_state::<Arc<crate::engine_gate::EngineGate>>() {
+        gate.set_dictation_active(icon_state.is_busy());
+    }
+
     // Tray not built yet (early secure-input monitor callbacks). The intent
     // is kept and picked up by the first sync after the tray exists.
     if app.try_state::<TrayIcon>().is_none() {
