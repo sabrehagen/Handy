@@ -1,6 +1,6 @@
 [package]
 name = "handy"
-version = "0.10.3"
+version = "0.10.4"
 description = "Handy"
 authors = ["cjpais"]
 edition = "2021"
@@ -86,7 +86,7 @@ libc = "0.2"
 transcribe-cpp = { version = "0.6.0", default-features = false, features = [
   "serde",
 ] }
-handy-keys = "0.3.5"
+handy-keys = "0.3.6"
 ferrous-opencc = "0.2.3"
 clap = { version = "4", features = ["derive"] }
 specta = "=2.0.0-rc.22"
@@ -175,6 +175,9 @@ objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = "0.3"
 objc2-service-management = "0.3.2"
+# Posts the paste and auto-submit keys to the session event tap (input.rs).
+# Same version enigo already pulls in.
+core-graphics = "0.25"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # PRIMARY selection access for Shift+Insert paste (already in the tree via the clipboard plugin).
